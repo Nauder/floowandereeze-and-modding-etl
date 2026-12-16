@@ -4,6 +4,7 @@
 
 import json
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from pandas import read_parquet
@@ -63,6 +64,93 @@ class TestGameRoots:
             (False, ocg_path, ocg_path, True),
             (True, streaming_path, ocg_path, True),
         ]
+
+
+def test_scan_progress_counts_completed_directories_and_resets(
+    data_service, tmp_path, monkeypatch, caplog
+):
+    """Repeated GUI runs report fresh totals and exclude the skipped root folder."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    data_service.game_service.get_dir_data.side_effect = lambda *_: IdsData()
+    data_service.game_service.get_unity3d_data.return_value = IdsData()
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch(
+            "services.data_service.os.walk",
+            return_value=[("game", ["aa", "bb", "root"], [])],
+        ),
+        patch("services.data_service.NUM_THREADS", 2),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch("services.data_service.scan_directory", side_effect=lambda _: IdsData()),
+        caplog.at_level("INFO", logger="DataService"),
+    ):
+        for _ in range(2):
+            data_service.get_ids()
+            assert data_service.processed == 2
+            assert data_service.total_dirs == 2
+    assert caplog.text.count("Asset directories completed: 1/2") == 2
+    assert caplog.text.count("Asset directories completed: 2/2") == 2
+
+
+def test_scan_merges_in_input_order_even_when_results_finish_out_of_order(
+    data_service, tmp_path, monkeypatch
+):
+    """Process scheduling must not change which duplicate reference wins."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    data_service.game_service.get_unity3d_data.return_value = IdsData()
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch(
+            "services.data_service.os.walk",
+            return_value=[("game", ["aa", "bb"], [])],
+        ),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch(
+            "services.data_service.scan_directory",
+            side_effect=lambda directory: IdsData(card_id={"duplicate": directory[0]}),
+        ),
+        patch(
+            "services.data_service.as_completed",
+            side_effect=lambda futures: reversed(list(futures)),
+        ),
+    ):
+        data_service.get_ids()
+    ids = json.loads((tmp_path / "etl/services/temp/ids.json").read_text())
+    assert ids["card_id"] == {"duplicate": "bb"}
+
+
+def test_scan_failure_keeps_previous_ids(data_service, tmp_path, monkeypatch):
+    """A worker error must reach the GUI without publishing incomplete results."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    ids_path = tmp_path / "etl/services/temp/ids.json"
+    ids_path.write_text("previous results")
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch("services.data_service.os.walk", return_value=[("game", ["aa"], [])]),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch(
+            "services.data_service.scan_directory", side_effect=ValueError("bad bundle")
+        ),
+        pytest.raises(RuntimeError, match="Failed scanning asset directory") as error,
+    ):
+        data_service.get_ids()
+    assert isinstance(error.value.__cause__, ValueError)
+    assert ids_path.read_text() == "previous results"
 
 
 class TestAddSuffix:

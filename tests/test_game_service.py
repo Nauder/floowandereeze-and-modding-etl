@@ -13,7 +13,6 @@ from services.game_service import GameService
 from services.decode_service import DecodeService
 from util import CARD_FACE_SIZE, IdsData
 
-
 ASSET_KEYS = {
     "card/images/illust/common/card": None,
     "card/images/illust/tcg/card": None,
@@ -23,6 +22,24 @@ ASSET_KEYS = {
     "assets/resourcesassetbundle/protector/tcg/icon": None,
     "assets/resourcesassetbundle/protector/ocg/icon": None,
 }
+
+
+def test_bundle_progress_is_periodic_and_identifies_current_bundle(caplog):
+    env = SimpleNamespace(container={}, objects=[])
+    with (
+        patch(
+            "services.game_service.os.walk",
+            return_value=[("", [], ["first", "second", "third"])],
+        ),
+        patch("services.game_service.UnityPy.load", return_value=env),
+        patch("services.game_service.monotonic", side_effect=[0, 1, 6]),
+        caplog.at_level("INFO", logger="GameService"),
+    ):
+        GameService().get_dir_data("ab", False, "game_path")
+
+    assert "global local directory ab: bundle 1/3 (first)" in caplog.text
+    assert "global local directory ab: bundle 3/3 (third)" in caplog.text
+    assert "bundle 2/3" not in caplog.text
 
 
 def _run_extraction(ocg_only):

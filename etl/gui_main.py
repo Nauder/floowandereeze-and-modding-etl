@@ -125,7 +125,7 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
         )
         ocg_game_path_label.grid(row=1, column=0, sticky=tk.W, pady=(5, 0))
 
-        threads_label = ttk.Label(config_frame, text=f"Threads: {NUM_THREADS}")
+        threads_label = ttk.Label(config_frame, text=f"Worker limit: {NUM_THREADS}")
         threads_label.grid(row=2, column=0, sticky=tk.W, pady=(5, 0))
 
         # Create checkboxes for each step
@@ -244,7 +244,11 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
         handler.setFormatter(
             logging.Formatter("[%(asctime)s|%(name)s|%(levelname)s]: %(message)s")
         )
-        self.logger.addHandler(handler)
+        # Services use their own named loggers. Route all pipeline logs through
+        # the root logger so their progress and warnings reach the GUI too.
+        root_logger = logging.getLogger()
+        root_logger.setLevel(logging.INFO)
+        root_logger.addHandler(handler)
 
     def check_queue(self):
         """Check the queue for new text updates and display them in the output area."""
@@ -316,7 +320,7 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
                 self.logger.info(
                     'OCG game path: "%s"', OCG_GAME_PATH or "Not configured"
                 )
-                self.logger.info("Threads to use: %d", NUM_THREADS)
+                self.logger.info("Worker limit: %d", NUM_THREADS)
 
                 for (var, _), (_, func) in zip(self.checkboxes, self.steps):
                     if var.get():

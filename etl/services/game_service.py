@@ -3,6 +3,7 @@
 import os
 import re
 import logging
+from time import monotonic
 from typing import Any, Dict
 
 import UnityPy
@@ -67,8 +68,23 @@ class GameService:
         """
         ids = get_data_wrapper()
         root_path = get_streaming_path(game_path) if is_streaming else game_path
+        source = "streaming" if is_streaming else "local"
+        region = "OCG" if ocg_only else "global"
+        last_progress = None
         for _, _, files in os.walk(os.path.join(root_path, data_dir)):
-            for bundle in files:
+            for index, bundle in enumerate(files, start=1):
+                now = monotonic()
+                if last_progress is None or now - last_progress >= 5:
+                    self.logger.info(
+                        "Reading %s %s directory %s: bundle %d/%d (%s)",
+                        region,
+                        source,
+                        data_dir,
+                        index,
+                        len(files),
+                        bundle,
+                    )
+                    last_progress = now
                 env = UnityPy.load(
                     self.unity_service.prepare_environment(
                         is_streaming, bundle, game_path

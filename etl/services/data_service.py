@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from dataclasses import asdict
 from os.path import isfile
 from typing import Any, Dict, List, Tuple
@@ -21,7 +21,6 @@ from util import (
     get_data_wrapper,
     merge_nested_dict_lists,
     merge_nested_dicts,
-    chunkify,
     NUM_THREADS,
     STREAMING_PATH,
     OCG_STREAMING_PATH,
@@ -32,9 +31,9 @@ from util import (
 from .summon_animation import cutin_dataframe
 from .game_service import GameService
 from .card_icon_names import get_card_icon_name
+from .scan_service import AssetDirectory, scan_directory, scan_executor
 
 AssetRoot = Tuple[bool, str, str, bool]
-AssetDirectory = Tuple[str, bool, str, bool]
 
 
 class DataService:
@@ -45,6 +44,7 @@ class DataService:
         self.game_service = GameService()
         self.logger = logging.getLogger("DataService")
         self.processed = 0
+        self.total_dirs = 0
 
     def clean_data(self, sort_fields: bool = True) -> None:
         """Clean and validate the extracted data.
@@ -189,20 +189,54 @@ class DataService:
 
         game_roots = self.get_game_roots()
 
-        all_dirs = [
+        all_dirs: List[AssetDirectory] = [
             (data_dir, is_streaming, game_path, ocg_only)
             for is_streaming, path, game_path, ocg_only in game_roots
             for _, dirs, _ in os.walk(path)
             for data_dir in dirs
+            if data_dir != "root"
         ]
 
-        dir_chunks = chunkify(all_dirs, NUM_THREADS)
+        self.processed = 0
+        self.total_dirs = len(all_dirs)
+        max_workers = min(NUM_THREADS, os.cpu_count() or 1, self.total_dirs or 1)
+        self.logger.info(
+            "Scanning %d asset directories with %d worker processes.",
+            self.total_dirs,
+            max_workers,
+        )
 
-        with ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
-            results = list(executor.map(self.process_dirs, dir_chunks))
+        # Schedule directories individually so a slow directory cannot strand
+        # an entire chunk on one worker. Merge in input order, preserving the
+        # previous precedence for duplicate references regardless of timing.
+        results = {}
+        if all_dirs:
+            with scan_executor(max_workers) as executor:
+                futures = {
+                    executor.submit(scan_directory, directory): index
+                    for index, directory in enumerate(all_dirs)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        results[index] = future.result()
+                    except Exception as error:
+                        for pending in futures:
+                            pending.cancel()
+                        directory = all_dirs[index]
+                        raise RuntimeError(
+                            f"Failed scanning asset directory {directory}"
+                        ) from error
+                    self.processed += 1
+                    self.logger.info(
+                        "Asset directories completed: %d/%d (finished %s)",
+                        self.processed,
+                        self.total_dirs,
+                        all_dirs[index][0],
+                    )
 
-        for result in results:
-            self.merge_data(ids, result)
+        for index in range(len(all_dirs)):
+            self.merge_data(ids, results[index])
 
         self.logger.info("Getting unity3d data...")
 
@@ -235,26 +269,6 @@ class DataService:
             )
 
         return game_roots
-
-    def process_dirs(self, dir_list: List[AssetDirectory]) -> IdsData:
-        """Process a list of directories to extract game data.
-
-        Args:
-            dir_list: Directory name, streaming flag, game path, and OCG-only flag.
-
-        Returns:
-            Extracted asset-bundle references.
-        """
-        local_ids = get_data_wrapper()
-        for data_dir, is_streaming, game_path, ocg_only in dir_list:
-            if data_dir != "root":
-                dir_ids = self.game_service.get_dir_data(
-                    data_dir, is_streaming, game_path, ocg_only
-                )
-                self.merge_data(local_ids, dir_ids)
-                self.processed += 1
-
-        return local_ids
 
     def merge_data(self, ids: IdsData, result: IdsData) -> None:
         """Merge extracted data into the main data structure.

@@ -44,7 +44,7 @@ if __name__ == "__main__":
         BColors.ENDC,
     )
     logger.info(
-        "%sThreads to use: %d%s",
+        "%sWorker limit: %d%s",
         BColors.OKCYAN,
         NUM_THREADS,
         BColors.ENDC,

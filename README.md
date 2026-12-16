@@ -181,7 +181,11 @@ Modify the values in `config.json`, the configurations are:
 - **game_path** path to your Master Duel installation's user data, up to the 0000 folder.
 - **ocg_game_path** path to the OCG Master Duel version's user data, up to the 0000 folder. If omitted or invalid,
 OCG asset metadata extraction is skipped with a warning.
-- **num_threads** amount of threads to use when extracting data, performance varies by hardware.
+- **num_threads** maximum number of worker processes for extracting data (the existing
+configuration name is retained). Workers are capped at the available CPU count.
+Unity bundle parsing is CPU-intensive, so each worker runs in a separate process.
+Directories are scheduled individually to keep workers busy; extraction still reads
+every bundle. Both the CLI and GUI report bundle and directory progress.
 - **excluded_sleeves** sleeve assets to be ignored when building the list of sleeves. The game names sleeve materials
 the same way as animated sleeve frames, so they are removed manually.
 
