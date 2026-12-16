@@ -149,14 +149,16 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
         separator = ttk.Separator(self.main_frame, orient="horizontal")
         separator.grid(row=len(self.steps) + 2, column=0, sticky=(tk.W, tk.E), pady=10)
 
-        # Add field sorting checkbox
-        self.sort_fields_var = tk.BooleanVar(value=True)
-        self.sort_fields_cb = ttk.Checkbutton(
+        # Field layouts are detected automatically; review covers the rest.
+        self.review_fields_var = tk.BooleanVar(value=False)
+        self.review_fields_cb = ttk.Checkbutton(
             self.main_frame,
-            text="Sort Fields (requires user input)",
-            variable=self.sort_fields_var,
+            text="Review undetected fields (asks in the console)",
+            variable=self.review_fields_var,
         )
-        self.sort_fields_cb.grid(row=len(self.steps) + 3, column=0, sticky=tk.W, pady=5)
+        self.review_fields_cb.grid(
+            row=len(self.steps) + 3, column=0, sticky=tk.W, pady=5
+        )
 
         # Create run button
         self.run_button = ttk.Button(
@@ -195,7 +197,7 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
         self.main_frame.grid_rowconfigure(6, weight=0)  # Steps
         self.main_frame.grid_rowconfigure(7, weight=0)  # Steps
         self.main_frame.grid_rowconfigure(8, weight=0)  # Separator
-        self.main_frame.grid_rowconfigure(9, weight=0)  # Sort fields
+        self.main_frame.grid_rowconfigure(9, weight=0)  # Review fields
         self.main_frame.grid_rowconfigure(10, weight=0)  # Run button
         self.main_frame.grid_rowconfigure(11, weight=1)  # Output frame (expand)
         self.main_frame.grid_columnconfigure(0, weight=1)
@@ -286,10 +288,11 @@ class ETLGUI:  # pylint: disable=too-many-instance-attributes
     def clean_data(self):
         """Run the clean_data step of the ETL process.
 
-        Uses the sort_fields_var to determine whether to sort fields.
+        Field layouts are detected automatically. With review enabled, fields
+        that could not be detected are asked about in the console.
         """
         self.logger.info("Cleaning data...")
-        self.data_service.clean_data(sort_fields=self.sort_fields_var.get())
+        self.data_service.clean_data(review_fields=self.review_fields_var.get())
         self.logger.info("Done")
 
     def write_data(self):

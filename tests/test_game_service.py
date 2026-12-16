@@ -149,6 +149,44 @@ def test_field_item_id_comes_from_base_texture():
     GameService()._parse_field(ids, env, "bundle")
     assert ids.field == ["bundle"]
     assert ids.field_ids == {"bundle": "1090011"}
+    # The stand-in bundle has no 3D scene, so no board can be detected.
+    assert ids.field_layout == {"bundle": {"reliable": False}}
+
+
+def test_field_layout_is_detected_once_per_bundle():
+    ids = IdsData()
+    texture = _asset("Texture2D", m_Name="Mat_101_01_BaseColor_near")
+    env = SimpleNamespace(objects=[texture])
+    layout = MagicMock()
+    layout.to_dict.return_value = {"bottom": True, "flipped": False, "reliable": True}
+    with patch(
+        "services.game_service.detect_field_layout", return_value=layout
+    ) as detect:
+        service = GameService()
+        service._parse_field(ids, env, "bundle")
+        service._parse_field(ids, env, "bundle")  # a second matching container key
+    detect.assert_called_once_with(env, texture)
+    assert ids.field == ["bundle"]
+    assert ids.field_ids == {"bundle": "1090101"}  # three-digit IDs above 099
+    assert ids.field_layout["bundle"]["reliable"] is True
+
+
+def test_field_layout_errors_do_not_stop_the_scan(caplog):
+    ids = IdsData()
+    env = SimpleNamespace(
+        objects=[_asset("Texture2D", m_Name="Mat_011_01_BaseColor_near")]
+    )
+    with (
+        patch(
+            "services.game_service.detect_field_layout",
+            side_effect=ValueError("bad mesh"),
+        ),
+        caplog.at_level("WARNING", logger="GameService"),
+    ):
+        GameService()._parse_field(ids, env, "bundle")
+    assert ids.field == ["bundle"]
+    assert ids.field_layout == {"bundle": {"reliable": False}}
+    assert "bad mesh" in caplog.text
 
 
 def test_unity3d_extracts_metadata_without_reading_unrelated_objects():

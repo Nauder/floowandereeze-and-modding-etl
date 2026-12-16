@@ -1,13 +1,14 @@
 """Service for handling Unity asset operations."""
 
-import re
-from os.path import join
-from typing import Dict, List
+from os.path import isfile, join
+from typing import Any, Dict, List
 
 from PIL import Image
 from UnityPy import load as unity_load
 
 from util import GAME_PATH, SortSizes, get_streaming_path
+
+from .field_layout import FIELD_TEXTURE_PATTERN
 
 
 class UnityService:
@@ -44,6 +45,18 @@ class UnityService:
         """
         return join(GAME_PATH[:-23], "masterduel_Data", "data.unity3d")
 
+    def load_bundle(self, bundle: str, game_path: str = GAME_PATH) -> Any:
+        """Load a bundle from local data, falling back to StreamingAssets.
+
+        Raises:
+            FileNotFoundError: When the bundle exists in neither location.
+        """
+        for miss in (False, True):
+            path = self.prepare_environment(miss, bundle, game_path)
+            if isfile(path):
+                return unity_load(path)
+        raise FileNotFoundError(f"Bundle {bundle} not found in {game_path}")
+
     def fetch_image(
         self, bundle: str, img_type: str, miss: bool = False
     ) -> Image.Image:
@@ -51,29 +64,27 @@ class UnityService:
 
         Args:
             bundle: Name of the asset bundle.
-            type: Type of image to fetch.
-            miss: Whether a previous fetch attempt failed.
+            img_type: Type of image to fetch; "fld" selects a field's near
+                base-colour texture, anything else the first texture.
+            miss: Whether to look in the StreamingAssets folder.
 
         Returns:
             PIL Image object representing the fetched image.
-        """
-        env_path = self.prepare_environment(miss, bundle)
-        env = unity_load(env_path)
 
-        found: bool = False
+        Raises:
+            FileNotFoundError: When neither location holds a matching texture.
+        """
+        env = unity_load(self.prepare_environment(miss, bundle))
 
         for obj in env.objects:
             if obj.type.name == "Texture2D":
                 data = obj.read()
 
                 if img_type == "fld":
-                    found = (
-                        hasattr(data, "m_Name")
-                        and re.search(
-                            re.compile(r"mat_0\d\d_01_basecolor_near"),
-                            data.m_Name.lower(),
+                    found = bool(
+                        FIELD_TEXTURE_PATTERN.search(
+                            getattr(data, "m_Name", "").lower()
                         )
-                        and obj.type.name == "Texture2D"
                     )
                 else:
                     found = True
@@ -84,7 +95,9 @@ class UnityService:
                     img.name = "image.jpg"
                     return img
 
-        return self.fetch_image(bundle, True)
+        if miss:
+            raise FileNotFoundError(f"No {img_type} texture found in bundle {bundle}")
+        return self.fetch_image(bundle, img_type, True)
 
     def sort_sprite_list(
         self, sprite_list: List[str], sizes: SortSizes

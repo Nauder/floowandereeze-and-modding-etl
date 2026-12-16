@@ -16,9 +16,12 @@ from util import (
     get_streaming_path,
 )
 
+from .field_layout import FIELD_TEXTURE_PATTERN, detect_field_layout
 from .summon_animation import extract_cutin_metadata
 from .unity_service import UnityService
 from .decode_service import DecodeService
+
+FIELD_CONTAINER_PATTERN = re.compile(r"mat_\d{3}_near")
 
 
 class GameService:
@@ -139,9 +142,7 @@ class GameService:
                         and "assets/resourcesassetbundle/images/deckcase" in key
                     ):
                         self._parse_deck_box(ids, env, bundle)
-                    elif not ocg_only and re.search(
-                        re.compile(r"mat_0\d\d_near"), key.lower()
-                    ):
+                    elif not ocg_only and FIELD_CONTAINER_PATTERN.search(key.lower()):
                         self._parse_field(ids, env, bundle)
                     elif not ocg_only and "card/data" in key and "en-us/card_" in key:
                         self._parse_card_data_part(env, key.split("/")[-1], ids, bundle)
@@ -342,23 +343,54 @@ class GameService:
     def _parse_field(self, ids: IdsData, env: Any, bundle: str) -> None:
         """Parse field data from Unity environment.
 
+        Records the bundle, its item ID and the board layout detected from the
+        bundle's 3D scene, while the bundle is already loaded.
+
         Args:
             ids: ID collection to store parsed data.
             env: Unity environment.
             bundle: Bundle name.
         """
+        if bundle in ids.field_ids:
+            return  # several container keys of one bundle can match
         for obj in env.objects:
+            if obj.type.name != "Texture2D":
+                continue
             obj_data = obj.read()
-            if (
-                hasattr(obj_data, "m_Name")
-                and re.search(
-                    re.compile(r"mat_0\d\d_01_basecolor_near"), obj_data.m_Name.lower()
-                )
-                and obj.type.name == "Texture2D"
-            ):
+            match = FIELD_TEXTURE_PATTERN.search(
+                getattr(obj_data, "m_Name", "").lower()
+            )
+            if match:
                 ids.field.append(bundle)
-                field_number = re.match(r"mat_(\d+)_", obj_data.m_Name.lower())
-                ids.field_ids[bundle] = str(1090000 + int(field_number.group(1)))
+                ids.field_ids[bundle] = str(1090000 + int(match.group(1)))
+                ids.field_layout[bundle] = self.detect_field_layout(env, bundle, obj)
+                return
+
+    def detect_field_layout(
+        self, env: Any, bundle: str, texture: Any = None
+    ) -> Dict[str, Any]:
+        """Detect a field's board layout, never failing the surrounding scan.
+
+        Args:
+            env: Loaded field bundle.
+            bundle: Bundle name, for log messages.
+            texture: The field texture object, if already found.
+
+        Returns:
+            The layout as a dictionary; ``{"reliable": False}`` when the board
+            could not be found or read.
+        """
+        try:
+            layout = detect_field_layout(env, texture)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self.logger.warning(
+                "Could not detect the board layout of field %s: %s", bundle, error
+            )
+            return {"reliable": False}
+        if layout is None:
+            self.logger.warning("Field %s draws no board with its texture", bundle)
+            return {"reliable": False}
+        return layout.to_dict()
 
     def _parse_wallpaper(
         self, ids: IdsData, env: Any, bundle: str, wallpaper: str
