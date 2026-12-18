@@ -15,6 +15,7 @@ from util import (
     get_streaming_path,
 )
 
+from .music import extract_music_metadata
 from .summon_animation import extract_cutin_metadata
 from .unity_service import UnityService
 from .decode_service import DecodeService
@@ -61,6 +62,7 @@ class GameService:
             is_streaming: Whether to use streaming assets path.
             game_path: LocalData path for the game version being scanned.
             ocg_only: Whether to extract OCG cards, sleeves, and summon cut-ins.
+                Music is only read from the global version.
 
         Returns:
             Extracted asset-bundle references.
@@ -77,6 +79,8 @@ class GameService:
                 ids.summon_animation.update(
                     extract_cutin_metadata(env, bundle, is_streaming, ocg_only)
                 )
+                if not ocg_only:
+                    ids.music.update(extract_music_metadata(env, bundle, is_streaming))
                 for key in env.container.keys():
                     if data_dir.lower() == "c7":
                         pass

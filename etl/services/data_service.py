@@ -30,6 +30,7 @@ from util import (
 )
 
 from .summon_animation import cutin_dataframe
+from .music import merge_music, music_dataframe
 from .game_service import GameService
 from .card_icon_names import get_card_icon_name
 
@@ -264,6 +265,7 @@ class DataService:
             result: Data to merge.
         """
         ids.summon_animation.update(result.summon_animation)
+        merge_music(ids.music, result.music)
         ids.card_id.update(result.card_id)
         ids.ocg_card_id.update(result.ocg_card_id)
         ids.sleeve.extend(result.sleeve)
@@ -618,6 +620,9 @@ class DataService:
             cutin_dataframe(data).to_parquet(
                 "./data/summon_animations.parquet", index=False
             )
+
+            self.logger.info("Writing Music...")
+            music_dataframe(data).to_parquet("./data/music.parquet", index=False)
 
             self.logger.info("Updating Version...")
             with open("./data/version.txt", "w", encoding="utf-8") as file:
