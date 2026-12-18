@@ -122,6 +122,7 @@ class TestGetDataWrapper:
             "deck_box",
             "field",
             "field_ids",
+            "field_layout",
             "wallpaper",
             "card_data",
             "face",
@@ -144,6 +145,7 @@ class TestGetDataWrapper:
             "face",
             "coin",
             "card_icon",
+            "field_layout",
         ):
             assert getattr(wrapper, key) == {}, f"Expected empty dict for '{key}'"
 

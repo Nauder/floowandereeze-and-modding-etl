@@ -4,9 +4,10 @@
 
 import json
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from pandas import read_parquet
+from pandas import DataFrame, read_parquet
 import pytest
 
 from services.data_service import DataService
@@ -63,6 +64,93 @@ class TestGameRoots:
             (False, ocg_path, ocg_path, True),
             (True, streaming_path, ocg_path, True),
         ]
+
+
+def test_scan_progress_counts_completed_directories_and_resets(
+    data_service, tmp_path, monkeypatch, caplog
+):
+    """Repeated GUI runs report fresh totals and exclude the skipped root folder."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    data_service.game_service.get_dir_data.side_effect = lambda *_: IdsData()
+    data_service.game_service.get_unity3d_data.return_value = IdsData()
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch(
+            "services.data_service.os.walk",
+            return_value=[("game", ["aa", "bb", "root"], [])],
+        ),
+        patch("services.data_service.NUM_THREADS", 2),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch("services.data_service.scan_directory", side_effect=lambda _: IdsData()),
+        caplog.at_level("INFO", logger="DataService"),
+    ):
+        for _ in range(2):
+            data_service.get_ids()
+            assert data_service.processed == 2
+            assert data_service.total_dirs == 2
+    assert caplog.text.count("Asset directories completed: 1/2") == 2
+    assert caplog.text.count("Asset directories completed: 2/2") == 2
+
+
+def test_scan_merges_in_input_order_even_when_results_finish_out_of_order(
+    data_service, tmp_path, monkeypatch
+):
+    """Process scheduling must not change which duplicate reference wins."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    data_service.game_service.get_unity3d_data.return_value = IdsData()
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch(
+            "services.data_service.os.walk",
+            return_value=[("game", ["aa", "bb"], [])],
+        ),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch(
+            "services.data_service.scan_directory",
+            side_effect=lambda directory: IdsData(card_id={"duplicate": directory[0]}),
+        ),
+        patch(
+            "services.data_service.as_completed",
+            side_effect=lambda futures: reversed(list(futures)),
+        ),
+    ):
+        data_service.get_ids()
+    ids = json.loads((tmp_path / "etl/services/temp/ids.json").read_text())
+    assert ids["card_id"] == {"duplicate": "bb"}
+
+
+def test_scan_failure_keeps_previous_ids(data_service, tmp_path, monkeypatch):
+    """A worker error must reach the GUI without publishing incomplete results."""
+    monkeypatch.chdir(tmp_path)
+    data_service.create_temp_folders()
+    ids_path = tmp_path / "etl/services/temp/ids.json"
+    ids_path.write_text("previous results")
+    with (
+        patch.object(
+            data_service,
+            "get_game_roots",
+            return_value=[(False, "game", "game", False)],
+        ),
+        patch("services.data_service.os.walk", return_value=[("game", ["aa"], [])]),
+        patch("services.data_service.scan_executor", ThreadPoolExecutor),
+        patch(
+            "services.data_service.scan_directory", side_effect=ValueError("bad bundle")
+        ),
+        pytest.raises(RuntimeError, match="Failed scanning asset directory") as error,
+    ):
+        data_service.get_ids()
+    assert isinstance(error.value.__cause__, ValueError)
+    assert ids_path.read_text() == "previous results"
 
 
 class TestAddSuffix:
@@ -226,7 +314,7 @@ class TestCleanData:
             patch("json.dump") as mock_dump,
             patch("services.data_service.isfile", return_value=False),
         ):
-            data_service.clean_data(sort_fields=False)
+            data_service.clean_data()
         return mock_dump.call_args[0][0]
 
     def test_removes_icon_with_fewer_than_3_bundles(self, data_service):
@@ -316,20 +404,157 @@ class TestCleanData:
         assert "wp1" in result["wallpaper"]
         assert "wp2" not in result["wallpaper"]
 
-    def test_field_data_preserved_from_existing_file(self, data_service):
+    def test_field_labels_preserved_from_previous_run(self, data_service):
         existing_clean = {"field": {"bundle_x": {"bottom": True, "flipped": False}}}
-        dirty = self._make_dirty_data()
+        dirty = self._make_dirty_data(
+            field=["bundle_x"], field_layout={"bundle_x": {"reliable": False}}
+        )
 
         with (
             patch("builtins.open"),
             patch("json.load", side_effect=[dirty, existing_clean]),
             patch("json.dump") as mock_dump,
-            patch("services.data_service.isfile", return_value=True),
+            patch(
+                "services.data_service.isfile",
+                side_effect=lambda path: path.endswith("data.json"),
+            ),
         ):
-            data_service.clean_data(sort_fields=False)
+            data_service.clean_data()
 
         result = mock_dump.call_args[0][0]
-        assert result["field"] == {"bundle_x": {"bottom": True, "flipped": False}}
+        assert result["field"] == {
+            "bundle_x": {"bottom": True, "flipped": False, "source": "previous"}
+        }
+
+
+def _layout(bottom=False, flipped=True, reliable=True):
+    return {
+        "bottom": bottom,
+        "flipped": flipped,
+        "reliable": reliable,
+        "board_left": 0.0,
+        "board_top": 0.15,
+        "board_right": 1.0,
+        "board_bottom": 0.5,
+    }
+
+
+class TestResolveFields:
+    """Field layouts come from detection, then earlier labels, then review."""
+
+    @pytest.fixture(autouse=True)
+    def _in_tmp(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir()
+        (tmp_path / "etl/services/temp").mkdir(parents=True)
+
+    def _write_previous_export(self, rows):
+        DataFrame(rows).to_parquet("./data/fields.parquet")
+
+    def test_reliable_detection_is_used_with_rectangle(self, data_service):
+        data = {"field": ["a"], "field_layout": {"a": _layout()}}
+        assert data_service.resolve_fields(data) == {
+            "a": {
+                "bottom": False,
+                "flipped": True,
+                "source": "detected",
+                "board_left": 0.0,
+                "board_top": 0.15,
+                "board_right": 1.0,
+                "board_bottom": 0.5,
+            }
+        }
+
+    def test_unreliable_detection_falls_back_to_previous_export(self, data_service):
+        self._write_previous_export([{"bottom": True, "flipped": False, "bundle": "a"}])
+        data = {"field": ["a"], "field_layout": {"a": _layout(reliable=False)}}
+        assert data_service.resolve_fields(data) == {
+            "a": {"bottom": True, "flipped": False, "source": "previous"}
+        }
+
+    def test_previous_run_overrides_older_export(self, data_service):
+        self._write_previous_export([{"bottom": True, "flipped": False, "bundle": "a"}])
+        with open("./etl/services/temp/data.json", "w", encoding="utf-8") as file:
+            json.dump({"field": {"a": {"bottom": False, "flipped": True}}}, file)
+        data = {"field": ["a"], "field_layout": {"a": {"reliable": False}}}
+        assert data_service.resolve_fields(data)["a"]["flipped"] is True
+
+    def test_unknown_field_is_left_out_with_warning(self, data_service, caplog):
+        data = {"field": ["a"], "field_layout": {"a": _layout(reliable=False)}}
+        with caplog.at_level("WARNING", logger="DataService"):
+            assert data_service.resolve_fields(data) == {}
+        assert "left out" in caplog.text and "a" in caplog.text
+
+    def test_detection_disagreeing_with_earlier_label_is_reported(
+        self, data_service, caplog
+    ):
+        self._write_previous_export([{"bottom": True, "flipped": False, "bundle": "a"}])
+        data = {"field": ["a"], "field_layout": {"a": _layout()}}
+        with caplog.at_level("WARNING", logger="DataService"):
+            result = data_service.resolve_fields(data)
+        assert result["a"]["source"] == "detected"
+        assert "replaces the earlier" in caplog.text
+
+    def test_missing_layout_is_detected_from_bundle(self, data_service):
+        """Intermediate files from before detection still get layouts."""
+        data_service.game_service.detect_field_layout.return_value = _layout()
+        data = {"field": ["a"]}
+        result = data_service.resolve_fields(data)
+        data_service.game_service.unity_service.load_bundle.assert_called_once_with("a")
+        assert result["a"]["source"] == "detected"
+        assert data["field_layout"]["a"]["reliable"] is True
+
+    def test_unreadable_bundle_is_not_fatal(self, data_service):
+        data_service.game_service.unity_service.load_bundle.side_effect = (
+            FileNotFoundError("gone")
+        )
+        assert data_service.resolve_fields({"field": ["a"]}) == {}
+
+    def test_review_offers_detection_as_default(self, data_service, monkeypatch):
+        answers = iter(["", ""])
+        monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+        data = {
+            "field": ["a"],
+            "field_layout": {"a": _layout(bottom=True, flipped=False, reliable=False)},
+        }
+        assert data_service.resolve_fields(data, review_fields=True) == {
+            "a": {"bottom": True, "flipped": False, "source": "manual"}
+        }
+
+    def test_review_can_leave_field_out(self, data_service, monkeypatch):
+        monkeypatch.setattr("builtins.input", lambda _prompt: "3")
+        data = {"field": ["a"], "field_layout": {"a": {"reliable": False}}}
+        assert data_service.resolve_fields(data, review_fields=True) == {}
+
+    def test_duplicate_bundles_resolve_once(self, data_service):
+        data = {"field": ["a", "a"], "field_layout": {"a": _layout()}}
+        assert list(data_service.resolve_fields(data)) == ["a"]
+
+    def test_export_columns(self, data_service):
+        data = {
+            "field": {
+                "a": data_service.resolve_fields(
+                    {"field": ["a"], "field_layout": {"a": _layout()}}
+                )["a"],
+                "b": {"bottom": True, "flipped": False, "source": "previous"},
+            },
+            "item_names": {},
+        }
+        frame = data_service.get_field_dataframe(data)
+        assert list(frame.columns) == [
+            "bottom",
+            "flipped",
+            "bundle",
+            "display_name",
+            "layout_source",
+            "board_left",
+            "board_top",
+            "board_right",
+            "board_bottom",
+        ]
+        assert frame["layout_source"].tolist() == ["detected", "previous"]
+        assert frame.loc[0, "board_top"] == 0.15
+        assert frame["board_top"].isna().tolist() == [False, True]
 
 
 class TestWriteData:  # pylint: disable=too-few-public-methods

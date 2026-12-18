@@ -1,5 +1,6 @@
 """Main module for the ETL process of extracting and processing card data."""
 
+import argparse
 import logging
 
 from services.data_service import DataService
@@ -22,6 +23,15 @@ def decode_card_data() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--review-fields",
+        action="store_true",
+        help="ask about fields whose board layout could not be detected "
+        "automatically, instead of leaving them out",
+    )
+    args = parser.parse_args()
+
     logging.basicConfig(
         level=logging.INFO,
         format="[%(asctime)s|%(name)s|%(levelname)s]: %(message)s",
@@ -44,7 +54,7 @@ if __name__ == "__main__":
         BColors.ENDC,
     )
     logger.info(
-        "%sThreads to use: %d%s",
+        "%sWorker limit: %d%s",
         BColors.OKCYAN,
         NUM_THREADS,
         BColors.ENDC,
@@ -66,9 +76,8 @@ if __name__ == "__main__":
     data_service.get_card_data()
     logger.info(DONE_MESSAGE)
 
-    # NOTE: field sorting is not yet automated
     logger.info("Cleaning data...")
-    data_service.clean_data()
+    data_service.clean_data(review_fields=args.review_fields)
     logger.info(DONE_MESSAGE)
 
     logger.info("Writing data...")

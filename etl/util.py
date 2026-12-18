@@ -57,6 +57,7 @@ class IdsData:
     deck_box: Dict[int, Dict[str, str]] = dataclass_field(default_factory=dict)
     field: List[str] = dataclass_field(default_factory=list)
     field_ids: Dict[str, str] = dataclass_field(default_factory=dict)
+    field_layout: Dict[str, Dict[str, Any]] = dataclass_field(default_factory=dict)
     wallpaper: Dict[str, Dict[str, str]] = dataclass_field(default_factory=dict)
     card_data: Dict[str, str] = dataclass_field(default_factory=dict)
     face: Dict[str, int] = dataclass_field(default_factory=dict)

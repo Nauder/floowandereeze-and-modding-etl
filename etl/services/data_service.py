@@ -4,14 +4,14 @@ import json
 import logging
 import os
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from dataclasses import asdict
 from os.path import isfile
 from typing import Any, Dict, List, Tuple
 from datetime import datetime
 from pathlib import Path
 
-from pandas import DataFrame, Series
+from pandas import DataFrame, Series, read_parquet
 
 from util import (
     EXCLUDED_SLEEVES,
@@ -21,7 +21,6 @@ from util import (
     get_data_wrapper,
     merge_nested_dict_lists,
     merge_nested_dicts,
-    chunkify,
     NUM_THREADS,
     STREAMING_PATH,
     OCG_STREAMING_PATH,
@@ -33,9 +32,14 @@ from .summon_animation import cutin_dataframe
 from .music import merge_music, music_dataframe
 from .game_service import GameService
 from .card_icon_names import get_card_icon_name
+from .scan_service import AssetDirectory, scan_directory, scan_executor
 
 AssetRoot = Tuple[bool, str, str, bool]
-AssetDirectory = Tuple[str, bool, str, bool]
+
+CLEAN_DATA_PATH = "./etl/services/temp/data.json"
+FIELDS_EXPORT_PATH = "./data/fields.parquet"
+FIELD_SOURCES = ("detected", "previous", "manual")
+BOARD_EDGES = ("board_left", "board_top", "board_right", "board_bottom")
 
 
 class DataService:
@@ -46,12 +50,15 @@ class DataService:
         self.game_service = GameService()
         self.logger = logging.getLogger("DataService")
         self.processed = 0
+        self.total_dirs = 0
 
-    def clean_data(self, sort_fields: bool = True) -> None:
+    def clean_data(self, review_fields: bool = False) -> None:
         """Clean and validate the extracted data.
 
         Args:
-            sort_fields: Whether to sort fields (requires user input). Defaults to True.
+            review_fields: Ask on the console about fields whose layout could
+                not be detected and has no earlier label. Defaults to False,
+                which leaves such fields out of the export with a warning.
         """
         with open(
             "./etl/services/temp/data_dirty.json", "r", encoding="utf-8"
@@ -118,67 +125,218 @@ class DataService:
             for key in to_remove:
                 del data["wallpaper"][key]
 
-            self.logger.info("Sorting fields")
-            fields = {}
-            field_position_prompt = """
-                Was the field center:
-                [1] On the top
-                [2] On the bottom
-                [3] Neither
-                > 
-                """
-            field_flip_prompt = (
-                "Was the field top:\n[1] On the top\n[2] On the bottom\n[3] Neither\n> "
-            )
-
-            if sort_fields:
-                for field in sorted(data["field"]):
-                    field_data = {}
-                    field_image = self.game_service.unity_service.fetch_image(
-                        field, "fld"
-                    )
-                    field_image.show()
-
-                    field_type = 0
-                    while field_type not in ["1", "2", "3"]:
-                        field_type = input(field_position_prompt)
-                        match field_type:
-                            case "1":
-                                field_data["bottom"] = False
-                            case "2":
-                                field_data["bottom"] = True
-                            case "3":
-                                pass  # Skip unsupported fields
-
-                    if field_type in ["1", "2"]:
-                        field_type = 0
-                        while field_type not in ["1", "2"]:
-                            field_type = input(field_flip_prompt)
-
-                            match field_type:
-                                case "1":
-                                    field_data["flipped"] = False
-                                case "2":
-                                    field_data["flipped"] = True
-
-                        fields[field] = field_data
-
-                    print("\n")
-            else:
-                self.logger.info("Skipping field sorting")
-                if isfile("./etl/services/temp/data.json"):
-                    with open(
-                        "./etl/services/temp/data.json", "r", encoding="utf-8"
-                    ) as clean_file:
-                        clean_file_data = json.load(clean_file)
-                        fields = clean_file_data["field"]
-
-            data["field"] = fields
+            data["field"] = self.resolve_fields(data, review_fields)
 
             with open(
                 "./etl/services/temp/data.json", "w", encoding="utf-8"
             ) as clean_file:
                 json.dump(data, clean_file)
+
+    def resolve_fields(
+        self, data: Dict[str, Any], review_fields: bool = False
+    ) -> Dict[str, Dict[str, Any]]:
+        """Decide each field's layout for the export.
+
+        A reliable detection wins. Otherwise an earlier label for the same
+        bundle is kept, from the previous run or the current fields export.
+        Remaining fields are asked about when ``review_fields`` is set, and
+        left out with a warning otherwise.
+
+        Args:
+            data: Extracted data with a ``field`` list of bundles and, when
+                available, a ``field_layout`` mapping of detections.
+            review_fields: Whether to ask on the console about undecided fields.
+
+        Returns:
+            Layout per bundle, with ``bottom``, ``flipped``, ``source`` and the
+            detected board rectangle when the detection was used.
+        """
+        layouts = dict(data.get("field_layout") or {})
+        previous = self.load_previous_fields()
+        fields: Dict[str, Dict[str, Any]] = {}
+        counts = dict.fromkeys(FIELD_SOURCES, 0)
+        left_out = []
+
+        for bundle in sorted(set(data.get("field", []))):
+            layout = layouts.get(bundle)
+            if layout is None:
+                # Intermediate files written before detection existed.
+                layout = self.detect_missing_layout(bundle)
+                layouts[bundle] = layout
+            earlier = previous.get(bundle)
+
+            if layout.get("reliable"):
+                entry = {
+                    "bottom": bool(layout["bottom"]),
+                    "flipped": bool(layout["flipped"]),
+                    "source": "detected",
+                    **{edge: layout[edge] for edge in BOARD_EDGES},
+                }
+                if earlier and (earlier["bottom"], earlier["flipped"]) != (
+                    entry["bottom"],
+                    entry["flipped"],
+                ):
+                    self.logger.warning(
+                        "Field %s: detected bottom=%s flipped=%s replaces the "
+                        "earlier bottom=%s flipped=%s",
+                        bundle,
+                        entry["bottom"],
+                        entry["flipped"],
+                        earlier["bottom"],
+                        earlier["flipped"],
+                    )
+            elif earlier:
+                entry = {
+                    "bottom": earlier["bottom"],
+                    "flipped": earlier["flipped"],
+                    "source": "previous",
+                }
+            elif review_fields:
+                entry = self.review_field(bundle, layout)
+            else:
+                entry = None
+
+            if entry is None:
+                left_out.append(bundle)
+            else:
+                fields[bundle] = entry
+                counts[entry["source"]] += 1
+
+        data["field_layout"] = layouts
+        self.logger.info(
+            "Fields: %d detected, %d kept from earlier labels, %d reviewed, "
+            "%d left out",
+            counts["detected"],
+            counts["previous"],
+            counts["manual"],
+            len(left_out),
+        )
+        if left_out:
+            self.logger.warning(
+                "Fields left out because their board layout is unknown: %s. "
+                "Run with field review enabled to label them.",
+                ", ".join(left_out),
+            )
+        return fields
+
+    def load_previous_fields(self) -> Dict[str, Dict[str, bool]]:
+        """Collect earlier field labels: the last run's, then the export's.
+
+        Returns:
+            ``bottom`` and ``flipped`` per bundle.
+        """
+        previous: Dict[str, Dict[str, bool]] = {}
+        if isfile(FIELDS_EXPORT_PATH):
+            try:
+                frame = read_parquet(FIELDS_EXPORT_PATH)
+                for row in frame.itertuples(index=False):
+                    previous[row.bundle] = {
+                        "bottom": bool(row.bottom),
+                        "flipped": bool(row.flipped),
+                    }
+            except (OSError, ValueError, AttributeError) as error:
+                self.logger.warning("Could not read earlier field labels: %s", error)
+        if isfile(CLEAN_DATA_PATH):
+            try:
+                with open(CLEAN_DATA_PATH, "r", encoding="utf-8") as clean_file:
+                    earlier_fields = json.load(clean_file).get("field") or {}
+                for bundle, entry in earlier_fields.items():
+                    if isinstance(entry, dict) and {"bottom", "flipped"} <= set(entry):
+                        previous[bundle] = {
+                            "bottom": bool(entry["bottom"]),
+                            "flipped": bool(entry["flipped"]),
+                        }
+            except (OSError, ValueError, AttributeError) as error:
+                self.logger.warning("Could not read the last run's fields: %s", error)
+        return previous
+
+    def detect_missing_layout(self, bundle: str) -> Dict[str, Any]:
+        """Load a field bundle and detect its layout.
+
+        Returns:
+            The layout, or ``{"reliable": False}`` if the bundle cannot be read.
+        """
+        try:
+            env = self.game_service.unity_service.load_bundle(bundle)
+        except (OSError, ValueError) as error:
+            self.logger.warning("Could not load field %s: %s", bundle, error)
+            return {"reliable": False}
+        return self.game_service.detect_field_layout(env, bundle)
+
+    def review_field(
+        self, bundle: str, layout: Dict[str, Any]
+    ) -> Dict[str, Any] | None:
+        """Ask on the console how a field's board is laid out.
+
+        The texture is opened in the system image viewer. An unreliable
+        detection, when there is one, is offered as the default answer.
+
+        Returns:
+            The labelled layout, or None if the field should be left out.
+        """
+        guess = layout if "bottom" in layout else None
+        try:
+            self.game_service.unity_service.fetch_image(bundle, "fld").show()
+        except (OSError, ValueError) as error:
+            self.logger.warning("Could not show field %s: %s", bundle, error)
+
+        def ask(question: str, options: Dict[str, Any], default: str | None) -> Any:
+            hint = f" [Enter = {default}]" if default else ""
+            while True:
+                answer = input(f"{question}{hint}\n> ").strip() or default
+                if answer in options:
+                    return options[answer]
+
+        print(f"\nField {bundle}")
+        position = ask(
+            "Where is the duel board (the zones) in this texture?\n"
+            "[1] Top half\n[2] Bottom half\n[3] Neither, leave it out",
+            {"1": False, "2": True, "3": None},
+            None if guess is None else ("2" if guess["bottom"] else "1"),
+        )
+        if position is None:
+            return None
+        flipped = ask(
+            "Is the board upside down (the opponent's side towards the "
+            "texture's bottom edge)?\n[1] No\n[2] Yes",
+            {"1": False, "2": True},
+            None if guess is None else ("2" if guess["flipped"] else "1"),
+        )
+        return {"bottom": position, "flipped": flipped, "source": "manual"}
+
+    def get_field_dataframe(self, data: Dict[str, Any]) -> DataFrame:
+        """Build the fields export.
+
+        Board rectangle columns hold the detected position of the near half
+        of the duel mat as fractions of the texture (image coordinates, origin
+        at the top-left), and are null when the layout was not detected.
+        """
+        entries = data["field"]
+        fields = DataFrame(
+            {
+                "bottom": Series(
+                    [entry["bottom"] for entry in entries.values()], dtype=bool
+                ),
+                "flipped": Series(
+                    [entry["flipped"] for entry in entries.values()], dtype=bool
+                ),
+                "bundle": Series(list(entries.keys()), dtype=object),
+            }
+        )
+        fields["display_name"] = self.get_item_names(
+            data,
+            [data.get("field_ids", {}).get(bundle) for bundle in fields["bundle"]],
+            "fields",
+        )
+        fields["layout_source"] = Series(
+            [entry.get("source", "previous") for entry in entries.values()],
+            dtype=object,
+        )
+        for edge in BOARD_EDGES:
+            fields[edge] = Series(
+                [entry.get(edge) for entry in entries.values()], dtype="float64"
+            )
+        return fields
 
     def get_ids(self) -> None:
         """Extract and process game IDs from asset bundles."""
@@ -190,20 +348,54 @@ class DataService:
 
         game_roots = self.get_game_roots()
 
-        all_dirs = [
+        all_dirs: List[AssetDirectory] = [
             (data_dir, is_streaming, game_path, ocg_only)
             for is_streaming, path, game_path, ocg_only in game_roots
             for _, dirs, _ in os.walk(path)
             for data_dir in dirs
+            if data_dir != "root"
         ]
 
-        dir_chunks = chunkify(all_dirs, NUM_THREADS)
+        self.processed = 0
+        self.total_dirs = len(all_dirs)
+        max_workers = min(NUM_THREADS, os.cpu_count() or 1, self.total_dirs or 1)
+        self.logger.info(
+            "Scanning %d asset directories with %d worker processes.",
+            self.total_dirs,
+            max_workers,
+        )
 
-        with ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
-            results = list(executor.map(self.process_dirs, dir_chunks))
+        # Schedule directories individually so a slow directory cannot strand
+        # an entire chunk on one worker. Merge in input order, preserving the
+        # previous precedence for duplicate references regardless of timing.
+        results = {}
+        if all_dirs:
+            with scan_executor(max_workers) as executor:
+                futures = {
+                    executor.submit(scan_directory, directory): index
+                    for index, directory in enumerate(all_dirs)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        results[index] = future.result()
+                    except Exception as error:
+                        for pending in futures:
+                            pending.cancel()
+                        directory = all_dirs[index]
+                        raise RuntimeError(
+                            f"Failed scanning asset directory {directory}"
+                        ) from error
+                    self.processed += 1
+                    self.logger.info(
+                        "Asset directories completed: %d/%d (finished %s)",
+                        self.processed,
+                        self.total_dirs,
+                        all_dirs[index][0],
+                    )
 
-        for result in results:
-            self.merge_data(ids, result)
+        for index in range(len(all_dirs)):
+            self.merge_data(ids, results[index])
 
         self.logger.info("Getting unity3d data...")
 
@@ -237,26 +429,6 @@ class DataService:
 
         return game_roots
 
-    def process_dirs(self, dir_list: List[AssetDirectory]) -> IdsData:
-        """Process a list of directories to extract game data.
-
-        Args:
-            dir_list: Directory name, streaming flag, game path, and OCG-only flag.
-
-        Returns:
-            Extracted asset-bundle references.
-        """
-        local_ids = get_data_wrapper()
-        for data_dir, is_streaming, game_path, ocg_only in dir_list:
-            if data_dir != "root":
-                dir_ids = self.game_service.get_dir_data(
-                    data_dir, is_streaming, game_path, ocg_only
-                )
-                self.merge_data(local_ids, dir_ids)
-                self.processed += 1
-
-        return local_ids
-
     def merge_data(self, ids: IdsData, result: IdsData) -> None:
         """Merge extracted data into the main data structure.
 
@@ -278,6 +450,7 @@ class DataService:
         merge_nested_dicts(ids.wallpaper, result.wallpaper)
         ids.field.extend(result.field)
         ids.field_ids.update(result.field_ids)
+        ids.field_layout.update(result.field_layout)
         ids.card_data.update(result.card_data)
         ids.face.update(result.face)
 
@@ -463,24 +636,7 @@ class DataService:
             ocg_cards.to_parquet("./data/cards_ocg.parquet")
 
             self.logger.info("Writing Fields...")
-            fields = DataFrame()
-            fields.insert(0, "bundle", data["field"].keys())
-            fields.insert(
-                0,
-                "flipped",
-                Series([field["flipped"] for field in data["field"].values()]),
-            )
-            fields.insert(
-                0,
-                "bottom",
-                Series([field["bottom"] for field in data["field"].values()]),
-            )
-            fields["display_name"] = self.get_item_names(
-                data,
-                [data.get("field_ids", {}).get(bundle) for bundle in fields["bundle"]],
-                "fields",
-            )
-            fields.to_parquet("./data/fields.parquet")
+            self.get_field_dataframe(data).to_parquet(FIELDS_EXPORT_PATH)
 
             self.logger.info("Writing Wallpapers...")
             wallpapers = DataFrame()

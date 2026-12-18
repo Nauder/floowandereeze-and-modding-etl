@@ -362,10 +362,42 @@ class TestFields:
     def test_not_empty(self, fields):
         assert len(fields) > 0
 
+    LAYOUT_COLUMNS = {
+        "layout_source",
+        "board_left",
+        "board_top",
+        "board_right",
+        "board_bottom",
+    }
+
     def test_columns(self, fields):
         required = {"bottom", "flipped", "bundle"}
-        # Older exports do not include display names.
-        assert set(fields.columns) in (required, required | {"display_name"})
+        # Older exports lack display names and detected layouts.
+        assert set(fields.columns) in (
+            required,
+            required | {"display_name"},
+            required | {"display_name"} | self.LAYOUT_COLUMNS,
+        )
+
+    def test_layout_sources(self, fields):
+        if "layout_source" not in fields.columns:
+            pytest.skip("This fields export does not include detected layouts")
+        assert set(fields["layout_source"]) <= {"detected", "previous", "manual"}
+
+    def test_board_rectangles(self, fields):
+        if "layout_source" not in fields.columns:
+            pytest.skip("This fields export does not include detected layouts")
+        edges = ["board_left", "board_top", "board_right", "board_bottom"]
+        detected = fields["layout_source"] == "detected"
+        assert not fields.loc[detected, edges].isna().any().any()
+        assert fields.loc[~detected, edges].isna().all().all()
+        rectangles = fields.loc[detected, edges]
+        assert ((rectangles >= 0) & (rectangles <= 1)).all().all()
+        assert (rectangles["board_left"] < rectangles["board_right"]).all()
+        assert (rectangles["board_top"] < rectangles["board_bottom"]).all()
+        # The board's half of the texture must agree with the bottom flag.
+        centre = (rectangles["board_top"] + rectangles["board_bottom"]) / 2
+        assert ((centre > 0.5) == fields.loc[detected, "bottom"]).all()
 
     def test_no_nulls(self, fields):
         assert not fields[["bottom", "flipped", "bundle"]].isna().any().any()

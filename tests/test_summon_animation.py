@@ -234,7 +234,7 @@ def test_decoded_card_ids_join_through_clean_and_write(tmp_path, monkeypatch):
         (temp / filename).write_text(json.dumps(data), encoding="utf8")
     service = DataService()
     service.get_card_data()
-    service.clean_data(sort_fields=False)
+    service.clean_data()
     service.write_data()
     exported = pd.read_parquet(tmp_path / "data" / "summon_animations.parquet")
     assert exported.loc[0, "card_id"] == "8258"
