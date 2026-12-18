@@ -110,6 +110,7 @@ class TestGetDataWrapper:
     def test_returns_ids_data_dataclass(self):
         expected = {
             "summon_animation",
+            "music",
             "card_id",
             "ocg_card_id",
             "sleeve",

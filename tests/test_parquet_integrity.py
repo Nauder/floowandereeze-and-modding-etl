@@ -381,3 +381,47 @@ class TestFields:
         if "display_name" not in fields.columns:
             pytest.skip("This fields export does not include display names")
         assert fields["display_name"].notna().any()
+
+
+@pytest.fixture(scope="module")
+def music():
+    return _load("music.parquet")
+
+
+class TestMusic:
+    def test_not_empty(self, music):
+        assert len(music) > 0
+
+    def test_columns(self, music):
+        assert {
+            "bundle",
+            "name",
+            "category",
+            "stage",
+            "track_set",
+            "codec",
+            "sample_rate",
+            "channels",
+            "samples",
+            "loop_start",
+            "loop_end",
+            "duration",
+        }.issubset(music.columns)
+
+    def test_no_nulls(self, music):
+        assert not music[["bundle", "name", "category"]].isna().any().any()
+
+    def test_bundle_format(self, music):
+        assert music["bundle"].apply(_is_bundle).all()
+
+    def test_unique(self, music):
+        assert music["bundle"].is_unique
+        assert music["name"].is_unique
+
+    def test_names(self, music):
+        assert music["name"].str.startswith("BGM_").all()
+
+    def test_loops_inside_track(self, music):
+        loops = music.dropna(subset=["loop_start", "loop_end"])
+        assert (loops["loop_start"] < loops["loop_end"]).all()
+        assert (loops["loop_end"] < loops["samples"]).all()

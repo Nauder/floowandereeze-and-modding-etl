@@ -28,6 +28,7 @@ references to the bundles containing the data, which can be used for modding.
   - CARD_* Files (en-us versions).
   - Deck Boxes.
   - Fields.
+  - Music tracks (BGM), with their format and loop points.
   - Player Icons.
   - Sleeves, including English display names.
 - **Transforms** raw game data into a structured format, and cleans bad data.
@@ -38,6 +39,7 @@ references to the bundles containing the data, which can be used for modding.
 - [Technologies Used](#technologies-used)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Music](#music)
 - [Testing](#testing)
 - [Important Files Structure](#important-files-structure)
 - [Configuration](#configuration)
@@ -103,6 +105,26 @@ Card icon labels are derived from recognized atlas symbols (attributes, monster
 types, Spell/Trap icons, rarities, Link ratings/arrows, and limits), rather than
 localized item text. Unrecognized future symbols receive null labels.
 
+## Music
+
+Each background music track is a Unity `AudioClip` in its own bundle, under
+`assets/resourcesassetbundle/sound/audioclip/bgm/`. The audio is an FMOD sound bank (FSB5) in the bundle's `.resource`
+file. The ETL reads only the bank's header, never the audio, and writes one row per track to `data/music.parquet`:
+
+| Column | Meaning |
+|---|---|
+| `bundle`, `name` | Bundle and clip name, such as `BGM_DUEL_EX_02_CLIMAX` |
+| `category` | `duel`, `menu`, `solo` or `other` (mini-games and events) |
+| `stage` | When a duel track plays: `normal`, `keycard`, `climax`, `phase_a`/`b`/`c` or `all`; null outside duels' sets |
+| `track_set` | Name without the stage, shared by the tracks of one duel set (`duel_ex_02`, or `duel_01` for the `normal_01`, `keycard_01` and `climax_01` tracks) |
+| `codec`, `sample_rate`, `channels`, `samples`, `duration` | Audio format; every current track is 48 kHz stereo Vorbis |
+| `loop_start`, `loop_end` | Inclusive sample range the game repeats after the first play; null for tracks that do not loop |
+| `source`, `asset_path`, `path_id` | Where the clip was found; the path ID is a decimal string |
+
+Categories and stages come from the clip names, as the game has no English names for its music. The game does not
+store the Vorbis setup header in the bank, so a replacement is easiest to write as an uncompressed PCM16 FSB5 bank with
+its own loop chunk, with the clip's compression format, length and resource size updated to match.
+
 ## Card summoning animation metadata
 
 `data/summon_animations.parquet` contains one row per card cut-in container asset,
@@ -148,6 +170,7 @@ pytest
 |---|---|
 | `tests/test_util.py` | Utility functions (`chunkify`, `merge_nested_dicts`, etc.) |
 | `tests/test_data_service.py` | `DataService` methods (data cleaning, merging, validation) |
+| `tests/test_music.py` | Music track discovery, FSB5 header parsing and export |
 | `tests/test_parquet_integrity.py` | Schema and data integrity of the committed Parquet files in `data/` |
 
 ### Notes
